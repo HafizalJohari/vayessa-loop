@@ -107,6 +107,10 @@ Build the MCP server (`npm run build:mcp`) and add the following to your AI clie
 
 Keep **VAYESSA LOOP** open in your browser (`http://localhost:5173/`) — the **MCP** status pill in the top bar will automatically connect to `ws://127.0.0.1:5174`.
 
+**Security notes**
+- The bridge on `ws://127.0.0.1:5174` only accepts connections from pages served on `localhost`, `127.0.0.1` or `[::1]`, so other websites open in your browser cannot drive the studio. If you open the studio from another address (for example your LAN IP), add it with `STRUDEL_BRIDGE_ALLOWED_ORIGINS="http://192.168.1.20:5173"` in the MCP server's `env`.
+- `record_audio` saves `.wav` files only inside the export folder: `exports/` in this project by default. Set `STRUDEL_EXPORT_DIR` in the MCP server's `env` to save somewhere else (for example your video project's audio folder).
+
 ---
 
 ## Documentation
@@ -127,4 +131,6 @@ Read the full step-by-step guide in **[USER_MANUAL.md](./USER_MANUAL.md)**.
 
 ## License
 
-Built with gratitude on top of the open-source [Strudel](https://codeberg.org/uzu/strudel) (AGPL-3.0) and [Hydra](https://hydra.ojack.xyz/) ecosystems.
+VAYESSA LOOP is licensed under the **GNU Affero General Public License v3.0** — see [LICENSE](./LICENSE).
+
+It is built on [Strudel](https://codeberg.org/uzu/strudel), which is AGPL-3.0, so VAYESSA LOOP is distributed under the same licence: if you share it or run it as a service for others, its full source code must be available to them under AGPL-3.0. It also uses [Hydra](https://hydra.ojack.xyz/) (`hydra-synth`) and [CodeMirror 6](https://codemirror.net/), under their own licences.
