@@ -2,15 +2,22 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { WebSocketServer, WebSocket } from 'ws';
 import { z } from 'zod';
+import { isAllowedOrigin, isWavBuffer, parseAllowedOrigins, resolveExportPath } from './security.js';
 import type { McpBridgeRequest, McpBridgeResponse, McpCommandName } from '../src/types/mcp.js';
 
 const BRIDGE_HOST = process.env.STRUDEL_BRIDGE_HOST || '127.0.0.1';
 const BRIDGE_PORT = Number(process.env.STRUDEL_BRIDGE_PORT || 5174);
 const COMMAND_TIMEOUT_MS = 8000;
+const EXTRA_ALLOWED_ORIGINS = parseAllowedOrigins(process.env.STRUDEL_BRIDGE_ALLOWED_ORIGINS);
+// dist-mcp/mcp-server/index.js -> project root /exports (independent of the MCP client's working directory)
+const EXPORT_DIR = process.env.STRUDEL_EXPORT_DIR
+  ? path.resolve(process.env.STRUDEL_EXPORT_DIR)
+  : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'exports');
 
 const CHEATSHEET = `# Strudel Studio Live-Coding Cheatsheet (for AI Models)
 
@@ -39,6 +46,7 @@ interface PendingCall {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
   timer: NodeJS.Timeout;
+  client: WebSocket;
 }
 
 class StudioWsBridge {
@@ -48,7 +56,21 @@ class StudioWsBridge {
 
   start(): void {
     try {
-      this.wss = new WebSocketServer({ host: BRIDGE_HOST, port: BRIDGE_PORT });
+      this.wss = new WebSocketServer({
+        host: BRIDGE_HOST,
+        port: BRIDGE_PORT,
+        // Any web page can open a WebSocket to 127.0.0.1, so only accept the studio app itself.
+        verifyClient: ({ origin }: { origin?: string }) => {
+          const allowed = isAllowedOrigin(origin, EXTRA_ALLOWED_ORIGINS);
+          if (!allowed) {
+            console.error(
+              `[strudel-studio-mcp] Refused bridge connection from origin ${origin ?? '(none)'}. ` +
+                'Add it to STRUDEL_BRIDGE_ALLOWED_ORIGINS if it is yours.'
+            );
+          }
+          return allowed;
+        },
+      });
 
       this.wss.on('listening', () => {
         console.error(
@@ -71,7 +93,8 @@ class StudioWsBridge {
             const msg = JSON.parse(raw.toString()) as McpBridgeResponse;
             if (!msg || !msg.id) return;
             const entry = this.pending.get(msg.id);
-            if (!entry) return;
+            // Only the window the command was sent to may answer it.
+            if (!entry || entry.client !== ws) return;
             clearTimeout(entry.timer);
             this.pending.delete(msg.id);
             if (msg.ok) {
@@ -86,6 +109,12 @@ class StudioWsBridge {
 
         ws.on('close', () => {
           this.clients.delete(ws);
+          for (const [id, entry] of this.pending) {
+            if (entry.client !== ws) continue;
+            clearTimeout(entry.timer);
+            this.pending.delete(id);
+            entry.reject(new Error('Strudel Studio window disconnected before responding'));
+          }
           console.error(
             `[strudel-studio-mcp] Browser disconnected (${this.clients.size} active)`
           );
@@ -126,7 +155,7 @@ class StudioWsBridge {
         reject(new Error(`Timed out waiting for Strudel Studio response to '${command}'`));
       }, timeoutMs);
 
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, client });
       client.send(JSON.stringify(payload));
     });
   }
@@ -385,16 +414,23 @@ server.tool(
     fileName: z
       .string()
       .optional()
-      .describe('Output filename (e.g. "motion-bgm.wav"). Saved in ./exports/ unless outputPath is provided.'),
+      .describe('Output filename (e.g. "motion-bgm.wav"), saved in the export folder (./exports/ by default).'),
     outputPath: z
       .string()
       .optional()
-      .describe('Optional absolute path where the WAV file should be saved on disk'),
+      .describe(
+        'Optional .wav path inside the export folder (relative to it, e.g. "project-a/intro.wav", or absolute within it). Paths outside the export folder are refused; set STRUDEL_EXPORT_DIR to change the folder.'
+      ),
     autoPlay: z.boolean().optional().default(true).describe('Start playback automatically before recording'),
     autoStopAfter: z.boolean().optional().default(true).describe('Stop playback after recording finishes'),
   },
   async (args) => {
     try {
+      // Validate the destination before recording so a bad path fails fast.
+      const targetPath = resolveExportPath(EXPORT_DIR, {
+        fileName: args.fileName,
+        outputPath: args.outputPath,
+      });
       const timeoutMs = Math.max(COMMAND_TIMEOUT_MS, (args.durationSeconds + 20) * 1000);
       const res = (await bridge.sendCommand(
         'record_audio',
@@ -411,19 +447,13 @@ server.tool(
         byteLength: number;
       };
 
-      const defaultName =
-        args.fileName && args.fileName.trim()
-          ? args.fileName.trim().endsWith('.wav')
-            ? args.fileName.trim()
-            : `${args.fileName.trim()}.wav`
-          : `vayessa-loop-${Date.now()}.wav`;
-
-      const targetPath = args.outputPath
-        ? path.resolve(args.outputPath)
-        : path.resolve(process.cwd(), 'exports', defaultName);
+      const wav = Buffer.from(res?.base64Wav ?? '', 'base64');
+      if (!isWavBuffer(wav)) {
+        throw new Error('Strudel Studio did not return valid WAV audio');
+      }
 
       await fs.mkdir(path.dirname(targetPath), { recursive: true });
-      await fs.writeFile(targetPath, Buffer.from(res.base64Wav, 'base64'));
+      await fs.writeFile(targetPath, wav);
 
       return toTextResult({
         ok: true,
